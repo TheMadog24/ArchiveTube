@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +12,7 @@ def get_connection():
     """Create a connection to the ArchiveTube database."""
     connection = sqlite3.connect(DATABASE_FILE)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
@@ -45,8 +47,60 @@ def initialize_database():
             )
         """)
 
-        # Remove the old individual-request log table.
-        # It contains no useful data yet.
+        # Store individual periods of active channel tracking.
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS channel_tracking_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                start_reason TEXT NOT NULL,
+                end_reason TEXT,
+                created_at TEXT NOT NULL,
+
+                FOREIGN KEY (channel_id)
+                    REFERENCES channels(id)
+                    ON DELETE RESTRICT
+            )
+        """)
+
+        # Prevent a channel from having multiple active sessions.
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+                idx_channel_tracking_sessions_active
+            ON channel_tracking_sessions(channel_id)
+            WHERE ended_at IS NULL
+        """)
+
+        # Store an append-only history of channel-related events.
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS channel_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                event_at TEXT,
+                detected_at TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                details_json TEXT,
+                source TEXT NOT NULL DEFAULT 'archive_tube',
+
+                FOREIGN KEY (channel_id)
+                    REFERENCES channels(id)
+                    ON DELETE RESTRICT
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+                idx_channel_events_channel
+            ON channel_events(channel_id, id)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+                idx_channel_events_event_at
+            ON channel_events(channel_id, event_at)
+        """)
 
         # Store aggregated API usage instead of individual requests.
         connection.execute("""
@@ -575,6 +629,310 @@ def archive_old_api_usage(days):
     except sqlite3.Error:
         connection.rollback()
         raise
+
+    finally:
+        connection.close()
+
+
+def _utc_now():
+    """Return the current UTC timestamp in ISO 8601 format."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _insert_channel_event(
+    connection,
+    channel_id,
+    event_type,
+    event_at=None,
+    details=None,
+    source="archive_tube",
+):
+    """Insert a channel event using an existing database connection."""
+
+    allowed_sources = {
+        "user",
+        "archive_tube",
+        "twitch",
+        "import",
+    }
+
+    if source not in allowed_sources:
+        raise ValueError("Unrecognized channel event source.")
+
+    if not isinstance(event_type, str) or not event_type.strip():
+        raise ValueError("Event type cannot be empty.")
+
+    now = _utc_now()
+
+    details_json = (
+        json.dumps(details, ensure_ascii=False) if details is not None else None
+    )
+
+    cursor = connection.execute(
+        """
+        INSERT INTO channel_events (
+            channel_id,
+            event_type,
+            event_at,
+            detected_at,
+            recorded_at,
+            details_json,
+            source
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            channel_id,
+            event_type,
+            event_at,
+            now,
+            now,
+            details_json,
+            source,
+        ),
+    )
+
+    return cursor.lastrowid
+
+
+def record_channel_event(
+    channel_id,
+    event_type,
+    event_at=None,
+    details=None,
+    source="archive_tube",
+):
+    """Record a channel event in its permanent history."""
+
+    connection = get_connection()
+
+    try:
+        event_id = _insert_channel_event(
+            connection,
+            channel_id,
+            event_type,
+            event_at,
+            details,
+            source,
+        )
+
+        connection.commit()
+
+        return event_id
+
+    except sqlite3.Error:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def start_tracking_session(
+    channel_id,
+    reason="manual",
+):
+    """Start a new continuous tracking session for a channel."""
+
+    now = _utc_now()
+
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        # Do not allow multiple active sessions for one channel.
+        active_session = connection.execute(
+            """
+            SELECT id
+            FROM channel_tracking_sessions
+            WHERE channel_id = ?
+            AND ended_at IS NULL
+            """,
+            (channel_id,),
+        ).fetchone()
+
+        if active_session:
+            raise ValueError("This channel already has an active tracking session.")
+
+        cursor = connection.execute(
+            """
+            INSERT INTO channel_tracking_sessions (
+                channel_id,
+                started_at,
+                start_reason,
+                created_at
+            )
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                channel_id,
+                now,
+                reason,
+                now,
+            ),
+        )
+
+        session_id = cursor.lastrowid
+
+        _insert_channel_event(
+            connection,
+            channel_id,
+            "tracking_started",
+            event_at=now,
+            details={"reason": reason},
+            source="archive_tube",
+        )
+
+        connection.commit()
+
+        return session_id
+
+    except (sqlite3.Error, ValueError):
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def end_tracking_session(
+    channel_id,
+    reason="manual",
+    event_type="tracking_stopped",
+):
+    """End the active tracking session for a channel."""
+
+    now = _utc_now()
+
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        active_session = connection.execute(
+            """
+            SELECT id
+            FROM channel_tracking_sessions
+            WHERE channel_id = ?
+            AND ended_at IS NULL
+            """,
+            (channel_id,),
+        ).fetchone()
+
+        if not active_session:
+            connection.commit()
+            return False
+
+        connection.execute(
+            """
+            UPDATE channel_tracking_sessions
+            SET
+                ended_at = ?,
+                end_reason = ?
+            WHERE id = ?
+            """,
+            (
+                now,
+                reason,
+                active_session["id"],
+            ),
+        )
+
+        _insert_channel_event(
+            connection,
+            channel_id,
+            event_type,
+            event_at=now,
+            details={"reason": reason},
+            source="archive_tube",
+        )
+
+        connection.commit()
+
+        return True
+
+    except (sqlite3.Error, ValueError):
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def get_channel_tracking_sessions(channel_id):
+    """Return tracking sessions for a channel, newest first."""
+
+    connection = get_connection()
+
+    try:
+        rows = connection.execute(
+            """
+            SELECT
+                id,
+                channel_id,
+                started_at,
+                ended_at,
+                start_reason,
+                end_reason,
+                created_at
+            FROM channel_tracking_sessions
+            WHERE channel_id = ?
+            ORDER BY started_at DESC
+            """,
+            (channel_id,),
+        ).fetchall()
+
+        return [dict(row) for row in rows]
+
+    finally:
+        connection.close()
+
+
+def get_channel_events(channel_id, limit=100):
+    """Return a channel's event history, newest first."""
+
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("Limit must be a positive integer.")
+
+    connection = get_connection()
+
+    try:
+        rows = connection.execute(
+            """
+            SELECT
+                id,
+                channel_id,
+                event_type,
+                event_at,
+                detected_at,
+                recorded_at,
+                details_json,
+                source
+            FROM channel_events
+            WHERE channel_id = ?
+            ORDER BY
+                COALESCE(event_at, detected_at, recorded_at) DESC,
+                id DESC
+            LIMIT ?
+            """,
+            (channel_id, limit),
+        ).fetchall()
+
+        events = []
+
+        for row in rows:
+            event = dict(row)
+
+            details_json = event.pop("details_json")
+
+            event["details"] = (
+                json.loads(details_json) if details_json is not None else None
+            )
+
+            events.append(event)
+
+        return events
 
     finally:
         connection.close()

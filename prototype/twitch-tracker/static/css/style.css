@@ -957,10 +957,11 @@ button {
 }
 
 .channel-library-grid .channel-library-card {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 16px;
-    padding: 20px;
+    padding: 42px 20px 20px;
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 10px;
@@ -1000,9 +1001,10 @@ button {
 }
 
 .channel-library-grid .channel-tracking-status {
-    align-self: flex-start;
+    position: absolute;
+    top: 12px;
+    right: 16px;
     flex-shrink: 0;
-    margin-left: auto;
 }
 
 .channel-tracking-status .status-indicator {
